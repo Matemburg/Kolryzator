@@ -1,0 +1,14 @@
+# Uwaga: PyTorch z CUDA 12.1 instaluje się osobno (patrz instaluj.bat):
+#   pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu121
+
+numpy<2
+opencv-python>=4.10
+pillow>=10.0
+tqdm
+einops
+scikit-image
+transformers==4.57.6
+huggingface-hub<1.0,>=0.34.0
+gradio>=5.0,<6
+imageio-ffmpeg
+truststore

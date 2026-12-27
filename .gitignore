@@ -1,0 +1,39 @@
+# Środowisko wirtualne i cache
+.venv/
+venv/
+cache/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Logi i wyniki
+logs/
+outputs/
+
+# Zewnętrzne klonowane silniki (pobierane przez instaluj.bat)
+DDColor/
+engines/
+
+# Pliki wideo i wagi modeli (żeby nigdy nie wypchnąć ich do Gita)
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.webm
+*.wmv
+*.flv
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+*.bin
+*.onnx
+*.zip
+*.part
+
+# System / IDE
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
