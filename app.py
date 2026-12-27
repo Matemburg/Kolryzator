@@ -13,6 +13,9 @@ import faulthandler
 import logging
 import os
 import re
+import shutil
+import subprocess
+import sys
 import threading
 import time
 import unicodedata
@@ -152,23 +155,131 @@ def _download_selected_weights(engine_label: str, progress=gr.Progress(track_tqd
         raise gr.Error(f"Błąd pobierania wag: {e}")
 
 
-def _on_video_upload(video_path: Optional[str]):
+def _clean_path(raw: Optional[str]) -> str:
+    """Usuwa cudzysłowy i spacje po wklejeniu ścieżki z Eksploratora Windows."""
+    if not raw:
+        return ""
+    return str(raw).strip().strip('"').strip("'").strip()
+
+
+def _fmt_size(num_bytes: int) -> str:
+    if num_bytes >= 1024**3:
+        return f"{num_bytes / (1024**3):.2f} GB"
+    return f"{num_bytes / (1024**2):.1f} MB"
+
+
+def _gradio_cache_size() -> int:
+    total = 0
+    if GRADIO_TEMP.is_dir():
+        for root, _, files in os.walk(GRADIO_TEMP):
+            for fn in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, fn))
+                except OSError:
+                    pass
+    return total
+
+
+def _cache_status_text() -> str:
+    return f"Pamięć tymczasowa Gradio (`cache/tmp/gradio`): **{_fmt_size(_gradio_cache_size())}**"
+
+
+def _clear_gradio_cache() -> str:
+    if GRADIO_TEMP.is_dir():
+        for entry in GRADIO_TEMP.iterdir():
+            try:
+                if entry.is_dir():
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    entry.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return f"✅ Wyczyszczono. {_cache_status_text()}"
+
+
+def _pick_video_dialog(current_path: str) -> str:
+    """Otwiera natywne okno wyboru pliku Windows w osobnym procesie (bezpieczne wątkowo, bez kopiowania)."""
+    init_dir = ""
+    cleaned = _clean_path(current_path)
+    if cleaned:
+        p = Path(cleaned)
+        if p.is_dir():
+            init_dir = str(p)
+        elif p.parent.is_dir():
+            init_dir = str(p.parent)
+
+    script = (
+        "import sys, tkinter as tk; "
+        "from tkinter import filedialog; "
+        "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); "
+        "p = filedialog.askopenfilename("
+        "parent=r, title='Wybierz plik wideo', initialdir=sys.argv[1] or None, "
+        "filetypes=[('Pliki wideo', '*.mp4 *.mkv *.avi *.mov *.webm *.wmv *.flv *.m4v *.mpg *.mpeg *.ts'), ('Wszystkie pliki', '*.*')]"
+        "); "
+        "r.destroy(); "
+        "sys.stdout.buffer.write(p.encode('utf-8'))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script, init_dir],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    chosen = proc.stdout.decode("utf-8", errors="replace").strip()
+    return chosen if chosen else current_path
+
+
+def _pick_folder_dialog(current_dir: str) -> str:
+    init_dir = _clean_path(current_dir)
+    if not init_dir or not os.path.isdir(init_dir):
+        init_dir = str(OUTPUTS_DIR)
+    script = (
+        "import sys, tkinter as tk; "
+        "from tkinter import filedialog; "
+        "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); "
+        "p = filedialog.askdirectory(parent=r, title='Wybierz folder zapisu wyników', initialdir=sys.argv[1]); "
+        "r.destroy(); "
+        "sys.stdout.buffer.write(p.encode('utf-8'))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script, init_dir],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    chosen = proc.stdout.decode("utf-8", errors="replace").strip()
+    return chosen if chosen else current_dir
+
+
+def _open_folder(folder_path: str) -> str:
+    folder = _clean_path(folder_path) or str(OUTPUTS_DIR)
+    p = Path(folder)
+    p.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        os.startfile(str(p))
+    return f"📁 Otwarto folder: `{p}`"
+
+
+def _on_video_load(raw_path: Optional[str]):
+    video_path = _clean_path(raw_path)
     if not video_path:
         return (
-            "Wgraj plik wideo, aby zobaczyć parametry filmu.",
+            "Podaj ścieżkę do pliku wideo lub kliknij **Wybierz plik z dysku…** (film **nie** jest kopiowany).",
             {"duration": 0.0, "fps": 0.0},
             gr.update(maximum=60, value=0),
             gr.update(maximum=60, value=0),
             gr.update(maximum=60, value=5),
             "Wybrany fragment (szybki test)",
-            "**Zakres:** wgraj plik wideo",
+            "**Zakres:** wybierz plik wideo",
+            None,
+            "",
         )
     try:
         info = probe_video(video_path)
+        size_txt = _fmt_size(os.path.getsize(video_path))
         audio_txt = "tak" if info.has_audio else "brak"
         dur_txt = f"{info.duration:.1f} s" if info.duration > 0 else "nieznany"
         summary = (
-            f"**Parametry filmu:** {info.width}×{info.height} px • "
+            f"**Plik (bezpośrednio z dysku, {size_txt}):** `{Path(video_path).name}`  \n"
+            f"**Parametry:** {info.width}×{info.height} px • "
             f"{info.fps:.2f} kl./s • długość: {dur_txt} • "
             f"ok. {info.estimated_frames} klatek • dźwięk: {audio_txt} • kodek: `{info.raw_codec}`"
         )
@@ -179,6 +290,18 @@ def _on_video_upload(video_path: Optional[str]):
         range_txt = _format_range_summary(
             "Wybrany fragment (szybki test)", 0.0, default_end, info.fps, info.duration
         )
+
+        # Wczytaj jedną klatkę podglądu bezpośrednio z dysku (bez kopiowania całego filmu)
+        preview_val = None
+        preview_msg = ""
+        try:
+            orig_bgr = extract_frame_bgr(video_path, timestamp_sec=default_ts)
+            orig_rgb = cv2.cvtColor(orig_bgr, cv2.COLOR_BGR2RGB)
+            preview_val = (orig_rgb, orig_rgb)
+            preview_msg = f"Klatka oryginalna z **{default_ts:.1f} s** — kliknij **👁️ Podgląd klatki**, aby zobaczyć kolor."
+        except Exception as pe:
+            _log.warning("Initial preview frame failed: %s", pe)
+
         return (
             summary,
             meta_state,
@@ -187,17 +310,26 @@ def _on_video_upload(video_path: Optional[str]):
             gr.update(maximum=max_ts, value=default_end),
             "Wybrany fragment (szybki test)",
             range_txt,
+            preview_val,
+            preview_msg,
         )
     except Exception as e:
         return (
-            f"⚠️ Nie udało się odczytać metadanych filmu: {e}",
+            f"⚠️ Nie udało się odczytać filmu: {e}",
             {"duration": 0.0, "fps": 0.0},
             gr.update(maximum=60, value=0),
             gr.update(maximum=60, value=0),
             gr.update(maximum=60, value=5),
             "Wybrany fragment (szybki test)",
             "",
+            None,
+            "",
         )
+
+
+def _pick_and_load_video(current_path: str):
+    chosen = _pick_video_dialog(current_path)
+    return (chosen, *_on_video_load(chosen))
 
 
 def _update_range_ui(mode: str, start_sec: float, end_sec: float, meta_state: dict):
@@ -251,8 +383,9 @@ def _preview_frame(
     saturation: float,
     progress=gr.Progress(track_tqdm=False),
 ):
-    if not video_path:
-        raise gr.Error("Najpierw wgraj plik wideo.")
+    video_path = _clean_path(video_path)
+    if not video_path or not os.path.isfile(video_path):
+        raise gr.Error("Najpierw wybierz poprawny plik wideo (przycisk 'Wybierz plik z dysku…' lub wklej ścieżkę).")
     engine_key = ENGINE_CHOICES[engine_label]
     model_id = MODEL_OPTIONS[model_label]
     progress(0.15, desc="Wyciągam wybraną klatkę z filmu...")
@@ -294,6 +427,7 @@ def _preview_frame(
 
 def _run_video_colorization(
     video_path: Optional[str],
+    out_dir_raw: Optional[str],
     engine_label: str,
     model_label: str,
     input_size: int,
@@ -312,8 +446,9 @@ def _run_video_colorization(
     crf: int,
     progress=gr.Progress(track_tqdm=False),
 ):
-    if not video_path:
-        raise gr.Error("Najpierw wgraj plik wideo.")
+    video_path = _clean_path(video_path)
+    if not video_path or not os.path.isfile(video_path):
+        raise gr.Error("Najpierw wybierz poprawny plik wideo (przycisk 'Wybierz plik z dysku…' lub wklej ścieżkę).")
 
     is_clip = range_mode != "Cały film"
     eff_start = 0.0
@@ -335,13 +470,16 @@ def _run_video_colorization(
         temporal_mode = TEMPORAL_CHOICES[temporal_label]
         cmnet_max_side = CMNET_RES_CHOICES[cmnet_res_label]
 
+        out_dir = Path(_clean_path(out_dir_raw) or str(OUTPUTS_DIR))
+        out_dir.mkdir(parents=True, exist_ok=True)
+
         stem = _safe_filename_stem(Path(video_path).stem)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         suffix = "_porownanie" if side_by_side else "_kolor"
         range_tag = f"_{int(eff_start)}s-{int(round(eff_start + eff_duration))}s" if is_clip else ""
         out_name = f"{stem}_{engine_key}{range_tag}{suffix}_{stamp}.mp4"
-        out_path = str(OUTPUTS_DIR / out_name)
-        _log.info("Start colorize: engine=%s, range=%s-%s, out=%s", engine_key, eff_start, eff_start + eff_duration, out_path)
+        out_path = str(out_dir / out_name)
+        _log.info("Start colorize: src=%s, engine=%s, range=%s-%s, out=%s", video_path, engine_key, eff_start, eff_start + eff_duration, out_path)
 
         last_update = [0.0]
 
@@ -372,11 +510,33 @@ def _run_video_colorization(
             cancel_event=_CANCEL_EVENT,
             progress_cb=cb,
         )
-        _log.info("Finished colorize: %s", result_path)
-        return result_path, result_path, f"✅ Zapisano: `{result_path}`", get_engines_status_markdown()
+        out_size = os.path.getsize(result_path)
+        _log.info("Finished colorize: %s (%d bytes)", result_path, out_size)
+
+        # Wstawiaj do odtwarzacza w przeglądarce tylko pliki <= 150 MB z folderu OUTPUTS_DIR,
+        # żeby Gradio nie kopiował wielogigabajtowych filmów do cache/tmp/gradio.
+        in_allowed = False
+        try:
+            Path(result_path).resolve().relative_to(OUTPUTS_DIR.resolve())
+            in_allowed = True
+        except ValueError:
+            in_allowed = False
+
+        if in_allowed and out_size <= 150 * 1024 * 1024:
+            return (
+                result_path,
+                f"✅ Zapisano (**{_fmt_size(out_size)}**): `{result_path}`",
+                get_engines_status_markdown(),
+            )
+        return (
+            None,
+            f"✅ Zapisano bezpośrednio na dysk (**{_fmt_size(out_size)}**): `{result_path}`  \n"
+            "*(Nie ładuję dużego pliku / spoza folderu `outputs` do przeglądarki, żeby go nie kopiować — kliknij **Otwórz folder wyników**.)*",
+            get_engines_status_markdown(),
+        )
     except InterruptedError:
         _log.info("Cancelled by user")
-        return None, None, "⏹️ Koloryzacja została anulowana.", get_engines_status_markdown()
+        return None, "⏹️ Koloryzacja została anulowana.", get_engines_status_markdown()
     except Exception as e:
         _log.exception("Colorize failed: %s", e)
         raise gr.Error(f"Błąd koloryzacji: {e}")
@@ -433,8 +593,32 @@ def build_ui() -> gr.Blocks:
             with gr.Tab("🎥 Koloryzacja filmu"):
                 with gr.Row():
                     with gr.Column(scale=5):
-                        video_in = gr.Video(label="Wgraj stary film (MP4, AVI, MOV, MKV…)", interactive=True)
-                        video_meta = gr.Markdown("Wgraj plik wideo, aby zobaczyć parametry filmu.")
+                        with gr.Group():
+                            gr.Markdown("### Źródło wideo (odczyt bezpośrednio z dysku – bez kopiowania)")
+                            video_path_in = gr.Textbox(
+                                label="Ścieżka do pliku wideo",
+                                placeholder=r'np. D:\Filmy\stary_film.mp4  (możesz też użyć „Kopiuj jako ścieżkę”)',
+                                max_lines=1,
+                            )
+                            with gr.Row():
+                                browse_btn = gr.Button("📂 Wybierz plik z dysku…", variant="secondary", scale=2)
+                                load_btn = gr.Button("🔄 Wczytaj", scale=1)
+                            video_meta = gr.Markdown(
+                                "Podaj ścieżkę do pliku wideo lub kliknij **Wybierz plik z dysku…** (film **nie** jest kopiowany)."
+                            )
+
+                        with gr.Accordion("Folder zapisu wyników i pamięć tymczasowa", open=False):
+                            out_dir_in = gr.Textbox(
+                                value=str(OUTPUTS_DIR),
+                                label="Folder zapisu wyników",
+                                max_lines=1,
+                            )
+                            with gr.Row():
+                                browse_out_btn = gr.Button("📂 Wybierz folder…", size="sm")
+                                open_out_btn = gr.Button("📁 Otwórz folder wyników", size="sm")
+                            cache_info_md = gr.Markdown(_cache_status_text())
+                            clear_cache_btn = gr.Button("🧹 Wyczyść stary cache uploadów", size="sm")
+                            folder_status_md = gr.Markdown("")
 
                         with gr.Group():
                             gr.Markdown("### Zakres do pokolorowania")
@@ -575,8 +759,8 @@ def build_ui() -> gr.Blocks:
 
                         with gr.Group():
                             gr.Markdown("### 2. Gotowy pokolorowany film")
-                            video_out = gr.Video(label="Wynik")
-                            file_out = gr.File(label="Pobierz plik MP4")
+                            video_out = gr.Video(label="Podgląd wyniku (dla plików ≤ 150 MB z folderu outputs)")
+                            open_result_dir_btn = gr.Button("📁 Otwórz folder z wynikiem", size="sm")
 
                 engine_dd.change(
                     fn=_on_engine_change,
@@ -588,10 +772,51 @@ def build_ui() -> gr.Blocks:
                     inputs=engine_dd,
                     outputs=[engines_status_md, dl_status_md],
                 )
-                video_in.change(
-                    fn=_on_video_upload,
-                    inputs=video_in,
-                    outputs=[video_meta, meta_state, preview_ts, start_sec, end_sec, range_mode, range_summary],
+                _load_outputs = [
+                    video_meta,
+                    meta_state,
+                    preview_ts,
+                    start_sec,
+                    end_sec,
+                    range_mode,
+                    range_summary,
+                    preview_slider,
+                    preview_info,
+                ]
+                browse_btn.click(
+                    fn=_pick_and_load_video,
+                    inputs=video_path_in,
+                    outputs=[video_path_in, *_load_outputs],
+                )
+                load_btn.click(
+                    fn=_on_video_load,
+                    inputs=video_path_in,
+                    outputs=_load_outputs,
+                )
+                video_path_in.submit(
+                    fn=_on_video_load,
+                    inputs=video_path_in,
+                    outputs=_load_outputs,
+                )
+                browse_out_btn.click(
+                    fn=_pick_folder_dialog,
+                    inputs=out_dir_in,
+                    outputs=out_dir_in,
+                )
+                open_out_btn.click(
+                    fn=_open_folder,
+                    inputs=out_dir_in,
+                    outputs=folder_status_md,
+                )
+                open_result_dir_btn.click(
+                    fn=_open_folder,
+                    inputs=out_dir_in,
+                    outputs=status_md,
+                )
+                clear_cache_btn.click(
+                    fn=_clear_gradio_cache,
+                    inputs=None,
+                    outputs=cache_info_md,
                 )
                 for ctrl in (range_mode, start_sec, end_sec):
                     ctrl.change(
@@ -626,13 +851,14 @@ def build_ui() -> gr.Blocks:
                 )
                 preview_btn.click(
                     fn=_preview_frame,
-                    inputs=[video_in, preview_ts, engine_dd, model_dd, input_size, deoldify_rf, saturation],
+                    inputs=[video_path_in, preview_ts, engine_dd, model_dd, input_size, deoldify_rf, saturation],
                     outputs=[preview_slider, preview_info],
                 )
                 run_btn.click(
                     fn=_run_video_colorization,
                     inputs=[
-                        video_in,
+                        video_path_in,
+                        out_dir_in,
                         engine_dd,
                         model_dd,
                         input_size,
@@ -650,7 +876,7 @@ def build_ui() -> gr.Blocks:
                         end_sec,
                         crf_slider,
                     ],
-                    outputs=[video_out, file_out, status_md, engines_status_md],
+                    outputs=[video_out, status_md, engines_status_md],
                 )
                 cancel_btn.click(fn=_cancel_job, inputs=None, outputs=status_md)
 

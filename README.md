@@ -9,6 +9,7 @@ Lokalna aplikacja (Gradio + CLI) do kolorowania starych, czarno-białych filmów
 4. **DDColor** — najszybszy, klatka po klatce z opcjonalną stabilizacją `DIS Optical Flow + EMA`.
 
 ## Najważniejsze funkcje
+- **Bez kopiowania filmu na dysk** — wybierasz plik bezpośrednio z dysku (natywne okno wyboru lub wklejona ścieżka, także z cudzysłowami z „Kopiuj jako ścieżkę”); możesz też wskazać dowolny folder zapisu i jednym kliknięciem wyczyścić stary cache Gradio.
 - **Koloryzacja krótkich fragmentów** (`Od` / `Do`, skróty `5 s`, `10 s`, `30 s`, `Cały film`, przycisk ustawiania startu z klatki podglądu).
 - **Własna klatka referencyjna w kolorze** dla ColorMNet / CMNET2.
 - **Skalowalna rozdzielczość koloru** (`480 / 540 / 720 / 1080 / Oryginalna`) przy zachowaniu pełnej ostrości oryginalnego kanału jasności `L`.
